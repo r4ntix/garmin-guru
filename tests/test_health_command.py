@@ -276,6 +276,19 @@ SAMPLE_HRV_DATA = {
     }
 }
 
+SAMPLE_HRV_SHIFTED_DATA = {
+    "hrv_summary": {
+        "weekly_avg": 79,
+        "last_night_avg": 75,
+        "baseline": {
+            "balanced_low": 67,
+            "balanced_upper": 78,
+        },
+        "status": "BALANCED",
+        "feedback_phrase": "HRV_BALANCED_6",
+    }
+}
+
 SAMPLE_HRV_RANGE = [
     {
         "calendar_date": date(2026, 3, 10),
@@ -337,6 +350,83 @@ class FakeGarminClientWithoutHrvEnrichment(FakeGarminClient):
     def get_hrv_range(self, start_date: date, end_date: date) -> list[dict]:
         """Simulate an auxiliary HRV range fetch failure."""
         raise RuntimeError(f"HRV range enrichment unavailable for {start_date}..{end_date}")
+
+
+class FakeGarminClientWithShiftedStatusDate(FakeGarminClient):
+    """Garmin client stub where Garmin returns a different summary date."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return deterministic health status data with a mismatched date."""
+        payload = dict(SAMPLE_HEALTH_STATUS_DATA)
+        payload["calendar_date"] = "2026-03-10"
+        return payload
+
+    def get_hrv(self, target_date: date) -> dict:
+        """Return HRV detail data aligned with the shifted payload date."""
+        assert target_date == date(2026, 3, 10)
+        return SAMPLE_HRV_SHIFTED_DATA
+
+
+class FakeGarminClientWithInvalidStatusDate(FakeGarminClient):
+    """Garmin client stub where Garmin returns an invalid summary date."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return deterministic health status data with an invalid date value."""
+        payload = dict(SAMPLE_HEALTH_STATUS_DATA)
+        payload["calendar_date"] = "not-a-date"
+        return payload
+
+
+class FakeGarminClientWithInvalidRangeStatusDate(FakeGarminClient):
+    """Garmin client stub where one range entry carries an invalid date."""
+
+    def get_health_status_range(self, start_date: date, end_date: date) -> list[dict]:
+        """Return deterministic range data with a malformed first date."""
+        payloads = [dict(item) for item in SAMPLE_HEALTH_STATUS_RANGE]
+        payloads[0]["calendar_date"] = "not-a-date"
+        return payloads
+
+
+class FakeGarminClientWithInvalidOutliers(FakeGarminClient):
+    """Garmin client stub where Garmin returns a non-numeric outlier count."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return deterministic health status data with an invalid outlier count."""
+        payload = dict(SAMPLE_HEALTH_STATUS_DATA)
+        payload["outliers_count"] = "unknown"
+        return payload
+
+
+class FakeGarminClientWithFractionalOutliers(FakeGarminClient):
+    """Garmin client stub where Garmin returns a fractional outlier count."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return deterministic health status data with a fractional outlier count."""
+        payload = dict(SAMPLE_HEALTH_STATUS_DATA)
+        payload["outliers_count"] = "0.5"
+        return payload
+
+
+class FakeGarminClientWithIntegralStringOutliers(FakeGarminClient):
+    """Garmin client stub where Garmin encodes outliers as an integral float string."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return deterministic health status data with an integral float-string outlier count."""
+        payload = dict(SAMPLE_HEALTH_STATUS_DATA)
+        payload["outliers_count"] = "3.0"
+        return payload
+
+
+class FakeGarminClientWithoutStatusData(FakeGarminClient):
+    """Garmin client stub where health status data is unavailable."""
+
+    def get_health_status_summary(self, target_date: date) -> dict:
+        """Return no single-day health status payload."""
+        return {}
+
+    def get_health_status_range(self, start_date: date, end_date: date) -> list[dict]:
+        """Return no range health status payload."""
+        return []
 
 
 class TestHealthSleepCommand:
@@ -559,6 +649,161 @@ class TestHealthStatusCommand:
         assert payload["data"]["baseline_lower_limit"] == 52.0
         assert payload["data"]["unit"] == "bpm"
 
+    def test_status_single_day_prefers_payload_date(self, monkeypatch, capsys) -> None:
+        """Test single-day outputs preserve Garmin's payload date when present."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithShiftedStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-10"
+
+    def test_status_detail_view_aligns_hrv_enrichment_with_payload_date(self, monkeypatch, capsys) -> None:
+        """Test detail view enriches HRV using Garmin's shifted payload date."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithShiftedStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="detail",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-10"
+        assert payload["metrics"]["hrv"]["hrv_status"] == "BALANCED"
+        assert payload["metrics"]["hrv"]["hrv_weekly_avg_ms"] == 79
+        assert payload["metrics"]["hrv"]["hrv_feedback_phrase"] == "HRV_BALANCED_6"
+
+    def test_status_metric_hrv_aligns_enrichment_with_payload_date(self, monkeypatch, capsys) -> None:
+        """Test single-day HRV metric view enriches using Garmin's shifted payload date."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithShiftedStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="detail",
+            metric="hrv",
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-10"
+        assert payload["metric"] == "hrv"
+        assert payload["data"]["hrv_status"] == "BALANCED"
+        assert payload["data"]["hrv_status_baseline_low_ms"] == 67
+        assert payload["data"]["hrv_feedback_phrase"] == "HRV_BALANCED_6"
+
+    def test_status_single_day_invalid_payload_date_falls_back_to_request_date(self, monkeypatch, capsys) -> None:
+        """Test single-day enrichment falls back to the requested date when Garmin returns an invalid date."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithInvalidStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="detail",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-11"
+        assert payload["metrics"]["hrv"]["hrv_status"] == "UNBALANCED"
+        assert payload["metrics"]["hrv"]["hrv_weekly_avg_ms"] == 80
+
+    def test_status_invalid_outliers_count_degrades_to_null_overall_status(self, monkeypatch, capsys) -> None:
+        """Test invalid outlier counts do not crash summary rendering."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithInvalidOutliers)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-11"
+        assert payload["overall_status"] is None
+        assert payload["outliers_count"] == "unknown"
+
+    def test_status_fractional_outliers_count_degrades_to_null_overall_status(self, monkeypatch, capsys) -> None:
+        """Test fractional outlier counts do not get truncated into valid states."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithFractionalOutliers)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-11"
+        assert payload["overall_status"] is None
+        assert payload["outliers_count"] == "0.5"
+
+    def test_status_integral_float_string_outliers_count_still_derives_status(self, monkeypatch, capsys) -> None:
+        """Test integral float strings remain accepted for Garmin count fields."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithIntegralStringOutliers)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["date"] == "2026-03-11"
+        assert payload["overall_status"] == "HAS_OUTLIERS"
+        assert payload["outliers_count"] == "3.0"
+
     def test_status_metric_hrv_json_degrades_when_enrichment_fails(self, monkeypatch, capsys) -> None:
         """Test HRV metric view still returns base metric data when enrichment fails."""
         monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithoutHrvEnrichment)
@@ -626,6 +871,46 @@ class TestHealthStatusCommand:
         assert "entries[0].date: 2026-03-10" in output
         assert "entries[1].overall_status: IN_RANGE" in output
 
+    def test_status_single_day_no_data_prints_standard_message(self, monkeypatch, capsys) -> None:
+        """Test single-day mode prints a no-data message when Garmin returns nothing."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithoutStatusData)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=date(2026, 3, 11),
+            start_date=None,
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+        command._status(args)
+
+        output = capsys.readouterr().out
+        assert "No health status data available for this date." in output
+
+    def test_status_range_no_data_prints_standard_message(self, monkeypatch, capsys) -> None:
+        """Test range mode prints a no-data message when Garmin returns nothing."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithoutStatusData)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=date(2026, 3, 10),
+            end_date=date(2026, 3, 11),
+            days=None,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+        command._status(args)
+
+        output = capsys.readouterr().out
+        assert "No health status data available for this date." in output
+
     def test_status_range_metric_json_outputs_series(self, monkeypatch, capsys) -> None:
         """Test range + metric returns a per-day metric series."""
         monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClient)
@@ -673,6 +958,48 @@ class TestHealthStatusCommand:
         assert payload["series"][0]["value"] == 75.0
         assert payload["series"][0]["status"] == "IN_RANGE"
         assert "hrv_status" not in payload["series"][0]
+
+    def test_status_range_summary_invalid_payload_date_degrades_to_null(self, monkeypatch, capsys) -> None:
+        """Test malformed range dates do not leak non-ISO strings into summary output."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithInvalidRangeStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=date(2026, 3, 10),
+            end_date=date(2026, 3, 11),
+            days=None,
+            view="summary",
+            metric=None,
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["entries"][0]["date"] is None
+        assert payload["entries"][1]["date"] == "2026-03-11"
+
+    def test_status_range_metric_invalid_payload_date_degrades_to_null(self, monkeypatch, capsys) -> None:
+        """Test malformed range dates do not leak non-ISO strings into metric series output."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClientWithInvalidRangeStatusDate)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=date(2026, 3, 10),
+            end_date=date(2026, 3, 11),
+            days=None,
+            view="summary",
+            metric="hrv",
+            json=True,
+            raw_json=False,
+        )
+        command._status(args)
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["series"][0]["date"] is None
+        assert payload["series"][1]["date"] == "2026-03-11"
 
     def test_status_range_detail_is_rejected(self, monkeypatch, capsys) -> None:
         """Test range mode rejects unsupported detail view."""
@@ -751,3 +1078,107 @@ class TestHealthStatusCommand:
 
         output = capsys.readouterr().out
         assert "Error: --days cannot be combined with --start-date/--end-date." in output
+
+    def test_status_rejects_non_positive_days(self, monkeypatch, capsys) -> None:
+        """Test --days must be strictly positive."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClient)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=None,
+            end_date=None,
+            days=0,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+
+        try:
+            command._status(args)
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("Expected SystemExit for non-positive --days")
+
+        output = capsys.readouterr().out
+        assert "Error: --days must be a positive integer." in output
+
+    def test_status_rejects_start_date_after_end_date(self, monkeypatch, capsys) -> None:
+        """Test explicit date ranges must be ordered."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClient)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=date(2026, 3, 11),
+            end_date=date(2026, 3, 10),
+            days=None,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+
+        try:
+            command._status(args)
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("Expected SystemExit for reversed date range")
+
+        output = capsys.readouterr().out
+        assert "Error: --start-date must be on or before --end-date." in output
+
+    def test_status_requires_end_date_when_start_date_is_present(self, monkeypatch, capsys) -> None:
+        """Test explicit range selection requires both boundaries."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClient)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=date(2026, 3, 10),
+            end_date=None,
+            days=None,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+
+        try:
+            command._status(args)
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("Expected SystemExit for missing end date")
+
+        output = capsys.readouterr().out
+        assert "Error: --end-date is required when --start-date is provided." in output
+
+    def test_status_requires_start_date_when_end_date_is_present(self, monkeypatch, capsys) -> None:
+        """Test explicit range selection requires both boundaries."""
+        monkeypatch.setattr("garmin_cli.cli.commands.health.GarminClient", FakeGarminClient)
+
+        command = HealthCommand()
+        args = Namespace(
+            date=None,
+            start_date=None,
+            end_date=date(2026, 3, 11),
+            days=None,
+            view="summary",
+            metric=None,
+            json=False,
+            raw_json=False,
+        )
+
+        try:
+            command._status(args)
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("Expected SystemExit for missing start date")
+
+        output = capsys.readouterr().out
+        assert "Error: --start-date is required when --end-date is provided." in output

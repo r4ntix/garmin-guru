@@ -2,9 +2,10 @@
 
 import argparse
 import logging
+import math
 from collections.abc import Callable
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from ...cli.utils import (
     add_date_json_args,
@@ -21,6 +22,7 @@ from ...sleep_views import SLEEP_VIEWS, select_sleep_view
 from .base import Command
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 _HEALTH_STATUS_TYPE_TO_KEY = {
     "HR": "heart_rate",
@@ -47,11 +49,11 @@ _HEALTH_STATUS_METRIC_UNITS = {
 }
 
 
-def _load_optional_enrichment(loader: Callable[[], Any], *, context: str) -> Any | None:
+def _load_optional_enrichment(loader: Callable[[], _T], *, context: str) -> _T | None:
     """Return optional enrichment data without failing the parent command."""
     try:
         return loader()
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:
         logger.warning("Optional Garmin enrichment failed for %s: %s", context, err)
         return None
 
@@ -101,6 +103,25 @@ def _normalize_health_status_metric_name(metric: str | None) -> str | None:
     return _HEALTH_STATUS_METRIC_ALIASES.get(metric)
 
 
+def _coerce_integral_int(value: Any) -> int | None:  # noqa: ANN401
+    """Safely coerce Garmin values that must carry integer semantics."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+
+    try:
+        coerced = float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+    if not math.isfinite(coerced) or not coerced.is_integer():
+        return None
+    return int(coerced)
+
+
 def _normalize_health_status_metrics(metrics: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401
     """Normalize Garmin health status metrics into stable CLI keys."""
     normalized: dict[str, dict[str, Any]] = {}
@@ -128,19 +149,57 @@ def _normalize_health_status_metrics(metrics: Any) -> dict[str, dict[str, Any]]:
 
 def _derive_health_status(outliers_count: Any) -> str | None:  # noqa: ANN401
     """Derive aggregate health status from Garmin outlier count."""
-    if outliers_count is None:
+    normalized_outliers = _coerce_integral_int(outliers_count)
+    if normalized_outliers is None:
         return None
-    return "IN_RANGE" if int(outliers_count) == 0 else "HAS_OUTLIERS"
+    return "IN_RANGE" if normalized_outliers == 0 else "HAS_OUTLIERS"
+
+
+def _parse_health_status_payload_date(value: Any) -> date | None:  # noqa: ANN401
+    """Parse Garmin calendar dates while rejecting malformed values."""
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _health_status_payload_date_text(payload: dict[str, Any]) -> str | None:
+    """Return a normalized ISO date string for Garmin payload dates."""
+    payload_date = _parse_health_status_payload_date(payload.get("calendar_date"))
+    if payload_date is None:
+        return None
+    return payload_date.isoformat()
+
+
+def _health_status_output_date(target_date: date, payload: dict[str, Any]) -> str:
+    """Prefer Garmin payload dates while preserving a request-date fallback."""
+    payload_date = _health_status_payload_date_text(payload)
+    if payload_date is not None:
+        return payload_date
+    return target_date.isoformat()
+
+
+def _health_status_enrichment_date(target_date: date, payload: dict[str, Any]) -> date:
+    """Resolve the Garmin payload date used for single-day enrichment fetches."""
+    payload_date = _parse_health_status_payload_date(payload.get("calendar_date"))
+    if payload_date is not None:
+        return payload_date
+    return target_date
 
 
 def _build_health_status_summary_entry(
     payload: dict[str, Any],
     *,
     include_metrics: bool = True,
+    fallback_date: date | None = None,
 ) -> dict[str, Any]:
     """Build a summary entry for a single health status payload."""
     output: dict[str, Any] = {
-        "date": payload.get("calendar_date"),
+        "date": _health_status_payload_date_text(payload) if fallback_date is None else _health_status_output_date(fallback_date, payload),
         "overall_status": _derive_health_status(payload.get("outliers_count")),
         "outliers_count": payload.get("outliers_count"),
     }
@@ -173,9 +232,7 @@ def _apply_hrv_detail_fields(target: dict[str, Any], hrv_data: dict[str, Any]) -
 
 def _build_health_status_summary_output(target_date: date, payload: dict[str, Any]) -> dict[str, Any]:
     """Build the default health status summary view."""
-    output = _build_health_status_summary_entry(payload)
-    output["date"] = str(target_date)
-    return output
+    return _build_health_status_summary_entry(payload, fallback_date=target_date)
 
 
 def _build_health_status_detail_output(
@@ -205,7 +262,7 @@ def _build_health_status_metric_output(
     if detail and metric_name == "hrv" and metric_data and hrv_data:
         _apply_hrv_detail_fields(metric_data, hrv_data)
     return {
-        "date": str(target_date),
+        "date": _health_status_output_date(target_date, payload),
         "metric": metric_name,
         "data": metric_data,
     }
@@ -236,18 +293,19 @@ def _build_health_status_range_metric_output(
     hrv_by_date: dict[str, dict[str, Any]] = {}
     if metric_name == "hrv" and isinstance(hrv_range, list):
         for item in hrv_range:
-            calendar_date = item.get("calendar_date")
+            calendar_date = _health_status_payload_date_text(item)
             if calendar_date is not None:
-                hrv_by_date[str(calendar_date)] = item
+                hrv_by_date[calendar_date] = item
 
     series: list[dict[str, Any]] = []
     for payload in payloads:
         metric_data = _normalize_health_status_metrics(payload.get("metrics")).get(metric_name)
         if not isinstance(metric_data, dict):
             continue
-        entry = {"date": payload.get("calendar_date"), **metric_data}
+        payload_date = _health_status_payload_date_text(payload)
+        entry = {"date": payload_date, **metric_data}
         if metric_name == "hrv":
-            hrv_detail = hrv_by_date.get(str(payload.get("calendar_date")))
+            hrv_detail = hrv_by_date.get(payload_date) if payload_date is not None else None
             if hrv_detail:
                 _apply_hrv_detail_fields(entry, {"hrv_summary": hrv_detail})
         series.append(entry)
@@ -474,11 +532,12 @@ class HealthCommand(Command):
             return
 
         hrv_data = None
+        hrv_target_date = _health_status_enrichment_date(target_date, data)
         metric_name = _normalize_health_status_metric_name(args.metric)
         if args.view == "detail" or metric_name == "hrv":
             hrv_data = _load_optional_enrichment(
-                lambda: client.get_hrv(target_date),
-                context=f"health status HRV {target_date}",
+                lambda: client.get_hrv(hrv_target_date),
+                context=f"health status HRV {hrv_target_date}",
             )
 
         output = _select_health_status_single_view(target_date, data, args, hrv_data=hrv_data)

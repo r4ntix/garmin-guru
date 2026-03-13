@@ -1,26 +1,54 @@
 """Normalized sleep views built from Garmin dailySleepData payloads."""
 
+import math
 from datetime import date, datetime, timezone
 from typing import Any
 
 SLEEP_VIEWS = ("summary", "coach", "timeline")
 
 
+def _coerce_float(value: Any) -> float | None:  # noqa: ANN401
+    """Safely coerce Garmin numeric payload values to float."""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_int(value: Any) -> int | None:  # noqa: ANN401
+    """Safely coerce Garmin numeric payload values to int."""
+    coerced = _coerce_float(value)
+    if coerced is None:
+        return None
+    return int(coerced)
+
+
+def _coerce_integral_int(value: Any) -> int | None:  # noqa: ANN401
+    """Safely coerce Garmin values that represent discrete enum codes."""
+    coerced = _coerce_float(value)
+    if coerced is None or not math.isfinite(coerced) or not coerced.is_integer():
+        return None
+    return int(coerced)
+
+
 def _format_clock_minutes(minutes: Any) -> str | None:  # noqa: ANN401
     """Convert Garmin minute-of-day values to HH:MM, supporting negative offsets."""
-    if minutes is None:
+    total_minutes = _coerce_integral_int(minutes)
+    if total_minutes is None:
         return None
-    total_minutes = int(minutes) % (24 * 60)
+    total_minutes %= 24 * 60
     hours, mins = divmod(total_minutes, 60)
     return f"{hours:02d}:{mins:02d}"
 
 
 def _format_local_timestamp(timestamp: Any) -> str | None:  # noqa: ANN401
     """Convert Garmin local timestamps to a readable local wall-clock string."""
-    if timestamp is None:
+    value = _coerce_float(timestamp)
+    if value is None:
         return None
-    value = int(timestamp)
-    if value > 10**12:
+    if abs(value) > 10**12:
         value /= 1000
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
@@ -41,9 +69,8 @@ def _coerce_gmt_datetime(timestamp: Any) -> datetime | None:  # noqa: ANN401
         text = timestamp.strip()
         if not text:
             return None
-        try:
-            value = float(text)
-        except ValueError:
+        value = _coerce_float(text)
+        if value is None:
             normalized = text.replace("Z", "+00:00")
             try:
                 dt = datetime.fromisoformat(normalized)
@@ -67,7 +94,7 @@ def _format_gmt_timestamp(timestamp: Any) -> str | None:  # noqa: ANN401
         return None
     dt = _coerce_gmt_datetime(timestamp)
     if dt is None:
-        return str(timestamp)
+        return None
     return dt.isoformat().replace("+00:00", "Z")
 
 
@@ -79,7 +106,10 @@ def _sleep_stage_name(activity_level: Any) -> str:  # noqa: ANN401
         2: "rem",
         3: "awake",
     }
-    return mapping.get(int(float(activity_level)), f"unknown_{activity_level}")
+    stage_code = _coerce_integral_int(activity_level)
+    if stage_code is None:
+        return f"unknown_{activity_level}"
+    return mapping.get(stage_code, f"unknown_{activity_level}")
 
 
 def _breathing_disruption_level(value: Any) -> str:  # noqa: ANN401
@@ -91,7 +121,10 @@ def _breathing_disruption_level(value: Any) -> str:  # noqa: ANN401
         3: "severe",
         255: "unavailable",
     }
-    return mapping.get(int(value), f"unknown_{value}")
+    severity_code = _coerce_integral_int(value)
+    if severity_code is None:
+        return f"unknown_{value}"
+    return mapping.get(severity_code, f"unknown_{value}")
 
 
 def _duration_between(start: Any, end: Any) -> int | None:  # noqa: ANN401
