@@ -23,8 +23,16 @@ garmin-cli status
 ### Health Commands
 
 ```bash
-garmin-cli health status --date 2025-01-15      # Daily summary
-garmin-cli health sleep --date 2025-01-15       # Sleep data
+garmin-cli health status --date 2025-01-15      # Health status summary
+garmin-cli health status --date 2025-01-15 --view detail
+garmin-cli health status --date 2025-01-15 --metric hrv --json
+garmin-cli health status --days 7 --metric heart-rate --json
+garmin-cli health status --date 2025-01-15 --raw-json
+garmin-cli health sleep --date 2025-01-15       # Sleep summary view
+garmin-cli health sleep --date 2025-01-15 --view coach    # Sleep coach view
+garmin-cli health sleep --date 2025-01-15 --view timeline # Sleep timeline view
+garmin-cli health sleep --date 2025-01-15 --view timeline --json   # JSON for selected view
+garmin-cli health sleep --date 2025-01-15 --raw-json       # Raw normalized Garmin payload
 garmin-cli health heart-rate --date 2025-01-15 # Heart rate
 garmin-cli health stress --date 2025-01-15     # Stress data
 garmin-cli health body-battery --date 2025-01-15
@@ -85,6 +93,7 @@ client = GarminClient.from_saved_tokens()
 
 # Get daily health data
 summary = client.get_daily_summary()
+health_status = client.get_health_status_summary()
 sleep = client.get_sleep()
 hr = client.get_heart_rate()
 stress = client.get_stress()
@@ -110,7 +119,8 @@ data = client.export_data(
 
 | Data Type | CLI Command | Python Method |
 |-----------|-------------|---------------|
-| Daily Summary | `health status` | `get_daily_summary()` |
+| Daily Summary | Python API only | `get_daily_summary()` |
+| Health Status | `health status` | `get_health_status_summary()`, `get_health_status_range()` |
 | Sleep | `health sleep` | `get_sleep()` |
 | Heart Rate | `health heart-rate` | `get_heart_rate()` |
 | Stress | `health stress` | `get_stress()` |
@@ -125,6 +135,28 @@ data = client.export_data(
 | Training Readiness | `performance readiness` | `get_training_readiness()` |
 | VO2 Max | `performance vo2max` | `get_vo2_max()` |
 | FTP | `performance ftp` | `get_ftp()` |
+
+## Sleep Command Contract
+
+`garmin-cli health sleep` is designed for agent consumption.
+
+- Default text output: flattened summary fields suitable for extraction.
+- `--view coach`: normalized coach-oriented view derived from verified `dailySleepData` fields.
+- `--view timeline`: normalized full-detail timeline view including segments, events, curve series, and SpO2 summary.
+- `--json`: returns structured JSON for the currently selected view.
+- `--raw-json`: returns the raw normalized `dailySleepData` payload and bypasses view shaping.
+
+## Health Status Command Contract
+
+`garmin-cli health status` follows the newer CLI spec.
+
+- Default text output: flattened single-day summary fields.
+- `--view detail`: expanded single-day metric view with HRV status/baseline fields.
+- `--metric <name>`: selects a single metric such as `heart-rate`, `hrv`, `respiration`, `skin-temp`, or `spo2`.
+- Range selectors: `--start-date/--end-date` or `--days`.
+- Range + `--metric`: returns a per-day metric series.
+- `--json`: returns structured JSON for the selected summary/detail/metric result.
+- `--raw-json`: returns the raw normalized health status payload for the selected single day or range.
 
 ## Token Storage
 

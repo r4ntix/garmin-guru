@@ -1,7 +1,9 @@
 """Health commands: sleep, status, weight, blood-pressure, spo2, heart-rate, age, stress, body-battery, ecg, report."""
 
 import argparse
-from datetime import date
+import logging
+from collections.abc import Callable
+from datetime import date, timedelta
 from typing import Any
 
 from ...cli.utils import (
@@ -9,12 +11,49 @@ from ...cli.utils import (
     get_target_date,
     get_total_sleep_seconds,
     handle_command_errors,
+    parse_date,
     print_json,
     print_no_data,
     print_output,
 )
 from ...client import GarminClient
+from ...sleep_views import SLEEP_VIEWS, select_sleep_view
 from .base import Command
+
+logger = logging.getLogger(__name__)
+
+_HEALTH_STATUS_TYPE_TO_KEY = {
+    "HR": "heart_rate",
+    "HRV": "hrv",
+    "RESPIRATION": "respiration",
+    "SKIN_TEMP_C": "skin_temp",
+    "SPO2": "spo2",
+}
+_HEALTH_STATUS_METRIC_ALIASES = {
+    "heart-rate": "heart_rate",
+    "heart_rate": "heart_rate",
+    "hrv": "hrv",
+    "respiration": "respiration",
+    "skin-temp": "skin_temp",
+    "skin_temp": "skin_temp",
+    "spo2": "spo2",
+}
+_HEALTH_STATUS_METRIC_UNITS = {
+    "heart_rate": "bpm",
+    "hrv": "ms",
+    "respiration": "brpm",
+    "skin_temp": "celsius",
+    "spo2": "percent",
+}
+
+
+def _load_optional_enrichment(loader: Callable[[], Any], *, context: str) -> Any | None:
+    """Return optional enrichment data without failing the parent command."""
+    try:
+        return loader()
+    except Exception as err:  # noqa: BLE001
+        logger.warning("Optional Garmin enrichment failed for %s: %s", context, err)
+        return None
 
 
 def _weight_grams_to_kg(weight: Any) -> float | None:  # noqa: ANN401
@@ -55,6 +94,241 @@ def _measurement_date(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _normalize_health_status_metric_name(metric: str | None) -> str | None:
+    """Normalize supported health status metric selectors."""
+    if metric is None:
+        return None
+    return _HEALTH_STATUS_METRIC_ALIASES.get(metric)
+
+
+def _normalize_health_status_metrics(metrics: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401
+    """Normalize Garmin health status metrics into stable CLI keys."""
+    normalized: dict[str, dict[str, Any]] = {}
+    if not isinstance(metrics, list):
+        return normalized
+
+    for item in metrics:
+        if not isinstance(item, dict):
+            continue
+        metric_key = _HEALTH_STATUS_TYPE_TO_KEY.get(str(item.get("type")))
+        if metric_key is None:
+            continue
+        normalized[metric_key] = {
+            "type": item.get("type"),
+            "value": item.get("value"),
+            "status": item.get("status"),
+            "baseline_lower_limit": item.get("baseline_lower_limit"),
+            "baseline_upper_limit": item.get("baseline_upper_limit"),
+            "percentage": item.get("percentage"),
+            "feedback_key": item.get("feedback_key"),
+            "unit": _HEALTH_STATUS_METRIC_UNITS.get(metric_key),
+        }
+    return normalized
+
+
+def _derive_health_status(outliers_count: Any) -> str | None:  # noqa: ANN401
+    """Derive aggregate health status from Garmin outlier count."""
+    if outliers_count is None:
+        return None
+    return "IN_RANGE" if int(outliers_count) == 0 else "HAS_OUTLIERS"
+
+
+def _build_health_status_summary_entry(
+    payload: dict[str, Any],
+    *,
+    include_metrics: bool = True,
+) -> dict[str, Any]:
+    """Build a summary entry for a single health status payload."""
+    output: dict[str, Any] = {
+        "date": payload.get("calendar_date"),
+        "overall_status": _derive_health_status(payload.get("outliers_count")),
+        "outliers_count": payload.get("outliers_count"),
+    }
+    if include_metrics:
+        output["metrics"] = _normalize_health_status_metrics(payload.get("metrics"))
+    return output
+
+
+def _apply_hrv_detail_fields(target: dict[str, Any], hrv_data: dict[str, Any]) -> None:
+    """Merge HRV status/baseline fields into a normalized metric payload."""
+    hrv_summary = hrv_data.get("hrv_summary", {})
+    if not isinstance(hrv_summary, dict):
+        return
+
+    baseline = hrv_summary.get("baseline", {})
+    if hrv_summary.get("status") is not None:
+        target["hrv_status"] = hrv_summary["status"]
+    if hrv_summary.get("weekly_avg") is not None:
+        target["hrv_weekly_avg_ms"] = hrv_summary["weekly_avg"]
+    if hrv_summary.get("last_night_avg") is not None:
+        target["hrv_last_night_avg_ms"] = hrv_summary["last_night_avg"]
+    if isinstance(baseline, dict):
+        if baseline.get("balanced_low") is not None:
+            target["hrv_status_baseline_low_ms"] = baseline["balanced_low"]
+        if baseline.get("balanced_upper") is not None:
+            target["hrv_status_baseline_upper_ms"] = baseline["balanced_upper"]
+    if hrv_summary.get("feedback_phrase") is not None:
+        target["hrv_feedback_phrase"] = hrv_summary["feedback_phrase"]
+
+
+def _build_health_status_summary_output(target_date: date, payload: dict[str, Any]) -> dict[str, Any]:
+    """Build the default health status summary view."""
+    output = _build_health_status_summary_entry(payload)
+    output["date"] = str(target_date)
+    return output
+
+
+def _build_health_status_detail_output(
+    target_date: date,
+    payload: dict[str, Any],
+    hrv_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the detailed health status view."""
+    output = _build_health_status_summary_output(target_date, payload)
+    metrics = output.get("metrics", {})
+    if isinstance(metrics, dict) and isinstance(metrics.get("hrv"), dict) and hrv_data:
+        _apply_hrv_detail_fields(metrics["hrv"], hrv_data)
+    return output
+
+
+def _build_health_status_metric_output(
+    target_date: date,
+    payload: dict[str, Any],
+    metric_name: str,
+    *,
+    detail: bool = False,
+    hrv_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a single-metric health status view."""
+    metrics = _normalize_health_status_metrics(payload.get("metrics"))
+    metric_data = dict(metrics.get(metric_name, {}))
+    if detail and metric_name == "hrv" and metric_data and hrv_data:
+        _apply_hrv_detail_fields(metric_data, hrv_data)
+    return {
+        "date": str(target_date),
+        "metric": metric_name,
+        "data": metric_data,
+    }
+
+
+def _build_health_status_range_summary_output(
+    start_date: date,
+    end_date: date,
+    payloads: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the range summary view for health status."""
+    return {
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "days": (end_date - start_date).days + 1,
+        "entries": [_build_health_status_summary_entry(payload) for payload in payloads],
+    }
+
+
+def _build_health_status_range_metric_output(
+    start_date: date,
+    end_date: date,
+    payloads: list[dict[str, Any]],
+    metric_name: str,
+    hrv_range: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a metric-specific range view for health status."""
+    hrv_by_date: dict[str, dict[str, Any]] = {}
+    if metric_name == "hrv" and isinstance(hrv_range, list):
+        for item in hrv_range:
+            calendar_date = item.get("calendar_date")
+            if calendar_date is not None:
+                hrv_by_date[str(calendar_date)] = item
+
+    series: list[dict[str, Any]] = []
+    for payload in payloads:
+        metric_data = _normalize_health_status_metrics(payload.get("metrics")).get(metric_name)
+        if not isinstance(metric_data, dict):
+            continue
+        entry = {"date": payload.get("calendar_date"), **metric_data}
+        if metric_name == "hrv":
+            hrv_detail = hrv_by_date.get(str(payload.get("calendar_date")))
+            if hrv_detail:
+                _apply_hrv_detail_fields(entry, {"hrv_summary": hrv_detail})
+        series.append(entry)
+
+    return {
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "metric": metric_name,
+        "series": series,
+    }
+
+
+def _resolve_health_status_range_args(args: argparse.Namespace) -> tuple[date, date, bool]:
+    """Resolve single-day or range status arguments and validate combinations."""
+    has_explicit_range = args.start_date is not None or args.end_date is not None
+    if args.days is not None and args.days <= 0:
+        raise ValueError("--days must be a positive integer.")
+    if args.date is not None and (has_explicit_range or args.days is not None):
+        raise ValueError("--date cannot be combined with --start-date/--end-date or --days.")
+    if args.days is not None and has_explicit_range:
+        raise ValueError("--days cannot be combined with --start-date/--end-date.")
+    if args.start_date is None and args.end_date is not None:
+        raise ValueError("--start-date is required when --end-date is provided.")
+    if args.start_date is not None and args.end_date is None:
+        raise ValueError("--end-date is required when --start-date is provided.")
+
+    if args.days is not None:
+        end_date = date.today()
+        start_date = end_date - timedelta(days=args.days - 1)
+        return start_date, end_date, True
+
+    if args.start_date is not None and args.end_date is not None:
+        if args.start_date > args.end_date:
+            raise ValueError("--start-date must be on or before --end-date.")
+        return args.start_date, args.end_date, True
+
+    target_date = get_target_date(args.date)
+    return target_date, target_date, False
+
+
+def _select_health_status_single_view(
+    target_date: date,
+    payload: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    hrv_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Select the single-day health status view."""
+    metric_name = _normalize_health_status_metric_name(args.metric)
+    detail = args.view == "detail"
+    if metric_name is not None:
+        return _build_health_status_metric_output(
+            target_date,
+            payload,
+            metric_name,
+            detail=detail,
+            hrv_data=hrv_data,
+        )
+    if detail:
+        return _build_health_status_detail_output(target_date, payload, hrv_data)
+    return _build_health_status_summary_output(target_date, payload)
+
+
+def _select_health_status_range_view(
+    start_date: date,
+    end_date: date,
+    payloads: list[dict[str, Any]],
+    args: argparse.Namespace,
+    *,
+    hrv_range: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Select the range health status view."""
+    if args.view == "detail":
+        raise ValueError("--view detail is not supported for date ranges.")
+
+    metric_name = _normalize_health_status_metric_name(args.metric)
+    if metric_name is not None:
+        return _build_health_status_range_metric_output(start_date, end_date, payloads, metric_name, hrv_range)
+    return _build_health_status_range_summary_output(start_date, end_date, payloads)
+
+
 class HealthCommand(Command):
     """Health statistics commands."""
 
@@ -72,11 +346,25 @@ class HealthCommand(Command):
         """Register health subcommands."""
         # sleep command
         sleep_parser = parser.add_parser("sleep", help="Sleep data")
-        add_date_json_args(sleep_parser).set_defaults(func=self._sleep)
+        add_date_json_args(sleep_parser)
+        sleep_parser.add_argument("--view", choices=SLEEP_VIEWS, default="summary", help="Structured sleep view")
+        sleep_parser.add_argument("--raw-json", action="store_true", help="Output the raw normalized sleep payload")
+        sleep_parser.set_defaults(func=self._sleep)
 
         # status command
         status_parser = parser.add_parser("status", help="Health status")
-        add_date_json_args(status_parser).set_defaults(func=self._status)
+        add_date_json_args(status_parser)
+        status_parser.add_argument("--start-date", type=parse_date, help="Start date (YYYY-MM-DD)")
+        status_parser.add_argument("--end-date", type=parse_date, help="End date (YYYY-MM-DD)")
+        status_parser.add_argument("--days", type=int, help="Number of recent days")
+        status_parser.add_argument("--view", choices=["summary", "detail"], default="summary", help="Structured view")
+        status_parser.add_argument(
+            "--metric",
+            choices=["heart-rate", "hrv", "respiration", "skin-temp", "spo2"],
+            help="Select a single health metric",
+        )
+        status_parser.add_argument("--raw-json", action="store_true", help="Output the raw normalized health status payload")
+        status_parser.set_defaults(func=self._status)
 
         # weight command
         weight_parser = parser.add_parser("weight", help="Weight data")
@@ -121,62 +409,86 @@ class HealthCommand(Command):
         target_date = get_target_date(args.date)
         data = client.get_sleep(target_date)
 
-        if args.json:
+        if not data:
+            print_no_data("sleep")
+            return
+
+        if args.raw_json:
             print_json(data)
+            return
+
+        output = select_sleep_view(target_date, data, args.view)
+        if args.json:
+            print_json(output)
         else:
-            # Build clean output dict
-            sleep_dto = data.get("daily_sleep_dto", data)
-            total_sleep = get_total_sleep_seconds(data)
-
-            output = {
-                "date": str(target_date),
-                "total_sleep_hours": round(total_sleep / 3600, 2) if total_sleep else 0,
-                "deep_sleep_sec": sleep_dto.get("deep_sleep_seconds"),
-                "light_sleep_sec": sleep_dto.get("light_sleep_seconds"),
-                "rem_sleep_sec": sleep_dto.get("rem_sleep_seconds"),
-            }
-
-            # Sleep score from nested structure
-            sleep_scores = sleep_dto.get("sleep_scores", {})
-            overall_score = sleep_scores.get("overall", {})
-            if overall_score.get("value") is not None:
-                output["sleep_score"] = overall_score["value"]
-
-            # Optional fields
-            if sleep_dto.get("avg_sleep_heart_rate") is not None:
-                output["avg_sleep_hr"] = sleep_dto["avg_sleep_heart_rate"]
-            if sleep_dto.get("avg_hrv") is not None:
-                output["avg_hrv_ms"] = sleep_dto["avg_hrv"]
-
             print_output(output)
 
     @handle_command_errors
     def _status(self, args: argparse.Namespace) -> None:
         """Handle health status command."""
         client = GarminClient()
-        target_date = get_target_date(args.date)
-        data = client.get_daily_summary(target_date)
+        start_date, end_date, is_range = _resolve_health_status_range_args(args)
+
+        if is_range:
+            data = client.get_health_status_range(start_date, end_date)
+            if not data:
+                print_no_data("health status")
+                return
+
+            if args.raw_json:
+                print_json(data)
+                return
+
+            hrv_range = None
+            metric_name = _normalize_health_status_metric_name(args.metric)
+            if metric_name == "hrv":
+                hrv_range = _load_optional_enrichment(
+                    lambda: client.get_hrv_range(start_date, end_date),
+                    context=f"health status HRV range {start_date}..{end_date}",
+                )
+
+            output = _select_health_status_range_view(
+                start_date,
+                end_date,
+                data,
+                args,
+                hrv_range=hrv_range,
+            )
+            if args.metric and not output.get("series"):
+                print_no_data("health status")
+                return
+            if args.json:
+                print_json(output)
+            else:
+                print_output(output)
+            return
+
+        target_date = start_date
+        data = client.get_health_status_summary(target_date)
+        if not data:
+            print_no_data("health status")
+            return
+
+        if args.raw_json:
+            print_json(data)
+            return
+
+        hrv_data = None
+        metric_name = _normalize_health_status_metric_name(args.metric)
+        if args.view == "detail" or metric_name == "hrv":
+            hrv_data = _load_optional_enrichment(
+                lambda: client.get_hrv(target_date),
+                context=f"health status HRV {target_date}",
+            )
+
+        output = _select_health_status_single_view(target_date, data, args, hrv_data=hrv_data)
+        if args.metric and not output.get("data"):
+            print_no_data("health status")
+            return
 
         if args.json:
-            print_json(data)
+            print_json(output)
         else:
-            output = {
-                "date": str(target_date),
-                "steps": data.get("total_steps"),
-                "distance_meters": data.get("total_distance_meters"),
-                "calories": data.get("total_kilocalories"),
-                "resting_hr": data.get("resting_heart_rate"),
-                "avg_stress": data.get("average_stress_level"),
-            }
-
-            # Body battery
-            if data.get("body_battery_at_wake_time") is not None:
-                output["body_battery_wake"] = data["body_battery_at_wake_time"]
-            if data.get("body_battery_highest_value") is not None:
-                output["body_battery_high"] = data["body_battery_highest_value"]
-            if data.get("body_battery_lowest_value") is not None:
-                output["body_battery_low"] = data["body_battery_lowest_value"]
-
             print_output(output)
 
     @handle_command_errors
@@ -275,14 +587,14 @@ class HealthCommand(Command):
             output = {"date": str(target_date)}
             has_data = False
 
-            if sleep_dto.get("average_sp_o2_value") is not None:
-                output["avg_spo2_percent"] = sleep_dto["average_sp_o2_value"]
+            if sleep_dto.get("average_sp_o_2_value") is not None:
+                output["avg_spo2_percent"] = sleep_dto["average_sp_o_2_value"]
                 has_data = True
-            if sleep_dto.get("lowest_sp_o2_value") is not None:
-                output["min_spo2_percent"] = sleep_dto["lowest_sp_o2_value"]
+            if sleep_dto.get("lowest_sp_o_2_value") is not None:
+                output["min_spo2_percent"] = sleep_dto["lowest_sp_o_2_value"]
                 has_data = True
-            if sleep_dto.get("highest_sp_o2_value") is not None:
-                output["max_spo2_percent"] = sleep_dto["highest_sp_o2_value"]
+            if sleep_dto.get("highest_sp_o_2_value") is not None:
+                output["max_spo2_percent"] = sleep_dto["highest_sp_o_2_value"]
                 has_data = True
 
             if has_data:

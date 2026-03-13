@@ -37,6 +37,9 @@ garmin-cli version
 
 ## CLI Commands
 
+CLI naming and output conventions for new modules are documented in [docs/cli-spec.md](/mnt/mac/Users/r4ntix/Workspace/github/garmin-guru/docs/cli-spec.md).
+Some older commands still expose historical flags such as `activity detail --laps` or `performance hrv --readings`.
+
 ### Activity Commands
 
 ```bash
@@ -62,11 +65,38 @@ garmin-cli activity intensity --date 2025-01-15
 ### Health Commands
 
 ```bash
-# Get health status (daily summary)
+# Get health status summary for a day
 garmin-cli health status --date 2025-01-15
 
-# Get sleep data
+# Get health status detail view
+garmin-cli health status --date 2025-01-15 --view detail
+
+# Get a single health status metric
+garmin-cli health status --date 2025-01-15 --metric hrv --json
+
+# Get health status range summary
+garmin-cli health status --start-date 2025-01-09 --end-date 2025-01-15
+
+# Get a metric series over a date range
+garmin-cli health status --days 7 --metric heart-rate --json
+
+# Get the raw normalized Garmin health status payload
+garmin-cli health status --date 2025-01-15 --raw-json
+
+# Get sleep summary
 garmin-cli health sleep --date 2025-01-15
+
+# Get sleep coach view
+garmin-cli health sleep --date 2025-01-15 --view coach
+
+# Get sleep timeline view
+garmin-cli health sleep --date 2025-01-15 --view timeline
+
+# Get structured JSON for the selected sleep view
+garmin-cli health sleep --date 2025-01-15 --view timeline --json
+
+# Get the raw normalized Garmin sleep payload
+garmin-cli health sleep --date 2025-01-15 --raw-json
 
 # Get weight data
 garmin-cli health weight --date 2025-01-15
@@ -173,10 +203,20 @@ summary = client.get_daily_summary()
 print(f"Steps: {summary.get('total_steps', 0)}")
 print(f"Calories: {summary.get('total_kilocalories', 0)} kcal")
 
+# Get sleep-period health status
+health_status = client.get_health_status_summary(date(2025, 1, 15))
+print(f"Overall Status: {health_status.get('outliers_count', 0)} outliers")
+
+# Get health status range
+health_status_range = client.get_health_status_range(date(2025, 1, 9), date(2025, 1, 15))
+print(f"Range Days: {len(health_status_range)}")
+
 # Get sleep data
 sleep = client.get_sleep()
 sleep_dto = sleep.get("daily_sleep_dto", sleep)
 print(f"Sleep Score: {sleep_dto.get('sleep_scores', {}).get('overall', {}).get('value')}")
+print(f"Recommended Sleep: {sleep_dto.get('sleep_need', {}).get('actual')} min")
+print(f"Circadian Status: {sleep_dto.get('sleep_alignment', {}).get('status')}")
 
 # Get heart rate
 hr = client.get_heart_rate()
@@ -230,8 +270,9 @@ data = client.export_data(
 | Data Type | Description | CLI Command |
 |-----------|-------------|-------------|
 | User Profile | Display name, devices, preferences | Python API only |
-| Daily Summary | Steps, calories, HR, stress, body battery | `health status` |
-| Sleep | Duration, phases, score, HRV | `health sleep` |
+| Daily Summary | Steps, calories, HR, stress, body battery | Python API only: `get_daily_summary()` |
+| Health Status | Sleep-period health status metrics, baseline ranges, and HRV detail | `health status` |
+| Sleep | Summary, coach fields, stages, events, full timeline series, raw `dailySleepData` payload | `health sleep` |
 | Heart Rate | Resting HR, zones, samples | `health heart-rate` |
 | Stress | Average stress, duration by level | `health stress` |
 | Body Battery | Energy monitoring, charges, drains | `health body-battery` |
@@ -281,6 +322,13 @@ src/garmin_cli/
 ```
 
 ## Development
+
+### Specs And Conventions
+
+- CLI naming and output contract: [docs/cli-spec.md](/mnt/mac/Users/r4ntix/Workspace/github/garmin-guru/docs/cli-spec.md)
+- Module spec template: [docs/module-spec-template.md](/mnt/mac/Users/r4ntix/Workspace/github/garmin-guru/docs/module-spec-template.md)
+- Sleep module spec: [docs/sleep-module-spec.md](/mnt/mac/Users/r4ntix/Workspace/github/garmin-guru/docs/sleep-module-spec.md)
+- Health status spec: [docs/health-status-spec.md](/mnt/mac/Users/r4ntix/Workspace/github/garmin-guru/docs/health-status-spec.md)
 
 ### Setup
 

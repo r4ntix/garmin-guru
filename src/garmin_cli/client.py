@@ -18,7 +18,6 @@ from garth import (
     DailyStress,
     DailySummary,
     HRVData,
-    SleepData,
     TrainingReadinessData,
     UserProfile,
     UserSettings,
@@ -271,20 +270,74 @@ class GarminClient:
         summary = DailySummary.get(date)
         return dataclass_to_dict(summary) or {}
 
+    def get_health_status_summary(self, target_date: date | None = None) -> dict[str, Any]:
+        """
+        Get sleep-period health status summary for a specific date.
+
+        Args:
+            target_date: Date to get health status for (defaults to today)
+
+        Returns:
+            Raw Garmin health status payload for the selected date
+        """
+        target_date = target_date or date.today()
+        data = self.auth.request(
+            "GET",
+            f"/healthstatus-service/healthstatus/summary/{target_date.isoformat()}",
+        )
+        return camel_to_snake_dict(data) if isinstance(data, dict) else {}
+
+    def get_health_status_range(
+        self,
+        start_date: date,
+        end_date: date,
+    ) -> list[dict[str, Any]]:
+        """
+        Get sleep-period health status summaries for a date range.
+
+        Args:
+            start_date: Start date
+            end_date: End date
+
+        Returns:
+            List of raw Garmin health status payloads, one per day
+        """
+        data = self.auth.request(
+            "GET",
+            f"/healthstatus-service/healthstatus/summary/{start_date.isoformat()}/{end_date.isoformat()}",
+        )
+        if not isinstance(data, list):
+            return []
+        return [camel_to_snake_dict(item) for item in data if isinstance(item, dict)]
+
     # ==================== Sleep ====================
 
-    def get_sleep(self, date: date | None = None) -> dict[str, Any]:
+    def get_sleep(self, target_date: date | None = None) -> dict[str, Any]:
         """
         Get sleep data for a specific date.
 
         Args:
-            date: Date to get sleep data for (defaults to today)
+            target_date: Date to get sleep data for (defaults to today)
 
         Returns:
-            Sleep data including duration, phases, HRV, etc.
+            Raw Garmin daily sleep payload including coach-related fields.
         """
-        sleep_data = SleepData.get(day=date)
-        return dataclass_to_dict(sleep_data) or {}
+        if target_date is None:
+            target_date = date.today()
+
+        data = self.auth.request(
+            "GET",
+            "/sleep-service/sleep/dailySleepData",
+            params={
+                "date": target_date.isoformat(),
+                "nonSleepBufferMinutes": 60,
+            },
+        )
+        normalized = camel_to_snake_dict(data) if isinstance(data, dict) else {}
+        sleep_dto = normalized.get("daily_sleep_dto", {})
+        if not isinstance(sleep_dto, dict) or not sleep_dto.get("id"):
+            return {}
+        return normalized
 
     def get_daily_sleep_stats(self, date: date | None = None) -> list[dict[str, Any]]:
         """
